@@ -1,0 +1,8 @@
+- For the diverse solutions part of the project. In the list of k best paths, check which solutions share the same root nodes (up to a certain point), and use this for clustering and genetic algorithms or so.
+- Measure the last time that progress was made and use this as heurgistic.
+- Instead of guiding through the RL process, initialize the policity through BC before performing RL
+- Sample states, sample actions that bring you closest to the sampled state.
+
+Marc:
+- Learn a priviliged teacher on specific trajectories
+- Plot data
