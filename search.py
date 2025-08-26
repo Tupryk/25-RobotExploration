@@ -15,12 +15,16 @@ class SearchNode:
                  action: np.ndarray,
                  state: tuple,
                  time: float,
-                 cost: float):
+                 cost: float,
+                 path: list=None,
+                 explore_node: bool=False):
         self.parent = parent
         self.action = action
         self.state = state
         self.time = time
         self.cost = cost
+        self.path = path
+        self.explore_node = explore_node
 
 class Search:
     tau_action=.1
@@ -30,6 +34,7 @@ class Search:
                  C: ry.Config,
                  configs: np.ndarray,
                  target_config_idx: int,
+                 target_config_C: ry.Config=None,
                  k_best: int=5,
                  k_best_min: int=5,
                  k_discount: int=0,
@@ -41,7 +46,6 @@ class Search:
                  verbose: int=0,
                  smart_explore: bool=False,
                  smart_explore_target_prob: float=.2,
-                 smart_explore_mini_samples: int=50,
                  use_physx: bool=False):
         
         self.C = C
@@ -52,9 +56,12 @@ class Search:
         if use_physx:
             self.sim = ry.Simulation(C, engine=ry.SimulationEngine.physx, verbose=2)
         else:
-            self.sim = MjSim(open('data/twoFingers.xml', 'r').read(), C, view=False)
+            self.sim = MjSim(open('data/twoFingers.xml', 'r').read(), C, view=False, verbose=0)
 
-        self.set_config(target_config_idx)
+        if target_config_idx != -1:
+            self.set_config(target_config_idx)
+        else:
+            self.set_ry_config(target_config_C)
         self.target_state = self.sim.getState()
 
         self.max_nodes = max_nodes
@@ -62,21 +69,21 @@ class Search:
         self.horizon = horizon
         self.smart_explore = smart_explore
         self.smart_sample_target_prob = smart_explore_target_prob
-        self.smart_explore_mini_samples = smart_explore_mini_samples
 
         self.k_best = k_best
         self.k_best_min = k_best_min
         self.k_discount = k_discount
         self.k_discount_every = k_discount_every
         
+        self.nodes = []
         self.best_costs = []
         self.best_costs_idx = []
         self.best_states = []
         self.min_cost = min_cost
 
-        relevant_frames = ["obj", "l_fing", "r_fing"]
+        self.relevant_frame_names = ["obj", "l_fing", "r_fing"]
         self.relevant_frames_weights = [1., 1., 1.]
-        self.relevant_frames_idxs = [C.getFrameNames().index(rf) for rf in relevant_frames]
+        self.relevant_frames_idxs = [C.getFrameNames().index(rf) for rf in self.relevant_frame_names]
         self.verbose = verbose
 
         self.nbrs = NearestNeighbors(n_neighbors=1, metric='euclidean')
@@ -136,18 +143,24 @@ class Search:
     def getNodeRelevantState(self, idx: int) -> np.ndarray:
         return self.nodes[idx].state[0][self.relevant_frames_idxs, :3].flatten()
 
-    def run(self, display: float=1.) -> tuple[list[SearchNode], float]:
-        state = self.sim.getState()
-        cost = compute_cost(state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
-        root = SearchNode(-1, None, state, 0., cost)
+    def set_start_node(self, root: SearchNode):
         self.nodes = [root]
-        self.best_costs = [cost]
+        self.best_costs = [root.cost]
         self.best_costs_idx = [0]
         self.best_states = [root.state[0]]
         self.kNN_nodes = np.array([self.getNodeRelevantState(0)])
 
+    def run(self, display: float=1.) -> tuple[list[SearchNode], float]:
+        
+        if len(self.nodes) == 0:
+            state = self.sim.getState()
+            cost = compute_cost(state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
+            root = SearchNode(-1, None, state, 0., cost)
+            self.set_start_node(root)
+
         if self.verbose > 0:
-            pbar = trange(self.max_nodes, desc="Physics RRT Search", unit="epoch")
+            name = "SUB Physics RRT Search" if self.verbose > 6 else "Physics RRT Search"
+            pbar = trange(self.max_nodes, desc=name, unit="epoch")
         else:
             pbar = range(self.max_nodes)
             
@@ -163,47 +176,41 @@ class Search:
                 self.nbrs.fit(self.kNN_nodes)
 
                 # Sample random sim state
-                if np.random.uniform() < self.smart_sample_target_prob:
+                exploring = not (np.random.uniform() < self.smart_sample_target_prob)
+                if exploring:
                     # Sample target sometimes
-                    sim_sample = self.target_state[0][self.relevant_frames_idxs, :3].flatten().reshape(1, -1)
+                    sim_sample = np.random.uniform(low=-.3, high=.3, size=self.kNN_nodes.shape[1]).reshape(1, -1)
                 else:
-                    sim_sample = np.random.uniform(low=-.5, high=.5, size=self.kNN_nodes.shape[1]).reshape(1, -1)
+                    sim_sample = self.target_state[0][self.relevant_frames_idxs, :3].flatten().reshape(1, -1)
                 
                 # Pick closest node
                 _, node_idx = self.nbrs.kneighbors(sim_sample)
-                node = self.nodes[node_idx[0][0]]
+                node_idx = int(node_idx[0][0])
+                node = self.nodes[node_idx]
 
-                # Sample random actions in closes node and pick the one closest to the sampled state
-                best_node = None
-                best_node_cost = float('inf')
+                # Use the ES method to travel to the sampled state
+                end_C = ry.Config()
+                end_C.addConfigurationCopy(self.C)
+                end_C.setJointState(sim_sample[..., 3:][0])
+                for j, name in enumerate(self.relevant_frame_names):
+                    end_C.getFrame(name).setPosition(sim_sample[..., j:j+3][0])
 
-                for _ in range(self.smart_explore_mini_samples):
-                    self.sim.setState(*node.state)
-                    current_q = self.C.getJointState()
-                    new_node_time = node.time
-                    q_targets = []
+                S = Search(end_C, None, -1, end_C,
+                           k_best=1000,
+                           k_best_min=10,
+                           k_discount=100,
+                           k_discount_every=1000,
+                           max_nodes=10000,
+                           stepsize=self.stepsize,
+                           verbose=0)
 
-                    hor = np.random.randint(1, self.horizon+1)
-                    h = range(hor)
-                    for _ in h:
-                        q_target = current_q + self.stepsize * np.random.randn(current_q.size)
-                        q_targets.append(q_target)
+                new_root = SearchNode(-1, node.action, node.state, node.time, cost)
+                S.set_start_node(new_root)
+                path, cost = S.run(display=0.)
+                del S
 
-                        # Simulate for control_tau time
-                        self.simulate_action(q_target, new_node_time, display)
-                        current_q = q_target
-                        new_node_time += self.tau_action
-
-                    # Save in new node
-                    state = self.sim.getState()
-                    
-                    cost = np.linalg.norm(sim_sample[0] - state[0][self.relevant_frames_idxs, :3].flatten())
-
-                    if best_node is None or cost < best_node_cost:
-                        best_node = SearchNode(node_idx, np.array(q_targets), state, new_node_time, cost)
-                        best_node_cost = cost
-
-                self.nodes.append(best_node)
+                new_node = SearchNode(node_idx, path[-1].action, path[-1].state, path[-1].time, cost, path, exploring)
+                self.nodes.append(new_node)
 
             else:
                 # Pick random node
@@ -268,10 +275,10 @@ class Search:
                     self.k_discount_every = 0
 
             # Report
-            if self.verbose > 0 and (i+1) % 1000 == 0:
+            if self.verbose > 0:
                 pbar.set_postfix(best_cost=min(self.best_costs))
-                if self.verbose > 1:
-                    print(f"#nodes: {len(self.nodes)} current node time: {node.time:.4f}, best cost: {min(self.best_costs)}, (k_best: {self.k_best})")
+            if self.verbose > 1 and (i+1) % 1000 == 0:
+                print(f"#nodes: {len(self.nodes)} current node time: {node.time:.4f}, best cost: {min(self.best_costs)}, (k_best: {self.k_best})")
 
             if min(self.best_costs) <= self.min_cost:
                 break
@@ -327,6 +334,9 @@ class Search:
             path.reverse()
             assert path[0] == self.nodes[0]
 
+        exploring_count = len([n for n in path if n.explore_node])
+        if self.verbose > 0:
+            print((exploring_count/len(path))*100, "% exploring nodes")
         # Forward simulate actions in one go and compare to stored states
         self.sim.setState(*path[0].state)
         path.pop(0)
@@ -337,20 +347,24 @@ class Search:
         C_sim_state.addConfigurationCopy(Cdisp)
 
         for node in path:
-            if len(node.action.shape) == 2:
-                for q in node.action:
-                    print(f"node time: {node.time:.4f}/{total_time:.4f}, node cost: {node.cost}")
-                    self.simulate_action(q, node.time, display)
-                    C_sim_state.setFrameState(node.state[0])
-                    # C_sim_state.view(False, "Sim state in node")
-                    # time.sleep(display/len(path))
+            if node.path:
+                for n in node.path[1:]:
+                    C_sim_state = self.execute_node(n, C_sim_state, display)
             else:
-                q_target = node.action
-                print(f"node time: {node.time:.4f}/{total_time:.4f}, node cost: {node.cost}")
-                self.simulate_action(q_target, node.time, display)
-                C_sim_state.setFrameState(node.state[0])
-                # C_sim_state.view(False, "Sim state in node")
-                # time.sleep(display/len(path))
-
+                C_sim_state = self.execute_node(node, C_sim_state, display)
+            print(f"node time: {node.time:.4f}/{total_time:.4f}, node cost: {node.cost}")
 
         self.C.view(True, "Final state")
+    
+    def execute_node(self, node: SearchNode, C_sim_state: ry.Config, display: float) -> ry.Config:
+
+        if len(node.action.shape) == 2:
+            for q in node.action:
+                self.simulate_action(q, node.time, display)
+                C_sim_state.setFrameState(node.state[0])
+        else:
+            q_target = node.action
+            self.simulate_action(q_target, node.time, display)
+            C_sim_state.setFrameState(node.state[0])
+        
+        return C_sim_state

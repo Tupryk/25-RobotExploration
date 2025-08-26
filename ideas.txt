@@ -2,6 +2,7 @@
 - Measure the last time that progress was made and use this as heurgistic.
 - Instead of guiding through the RL process, initialize the policity through BC before performing RL
 - Sample states, sample actions that bring you closest to the sampled state.
+- Make statistics about how much the exploration nodes impacted performance.
 
 Marc:
 - Learn a priviliged teacher on specific trajectories
