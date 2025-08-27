@@ -12,15 +12,16 @@ S = Search(D.C, D.positions, end_idx,
         k_best=1000,
         k_best_min=100,
         k_discount=100,
-        k_discount_every=1000,
+        k_discount_every=10000,
         # max_nodes=500000,
-        max_nodes=1000,
+        max_nodes=50000,
         min_cost=5e-3,
         verbose=1,
         stepsize=.1,
         horizon=1,
         smart_explore=True,
         smart_explore_target_prob=.2,
+        smart_explore_sampling="sub_rrt",
         use_physx=False)
 
 S.C.view(True, "Start Config")

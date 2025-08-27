@@ -1,3 +1,4 @@
+import cma
 import time
 import random
 import numpy as np
@@ -46,6 +47,7 @@ class Search:
                  verbose: int=0,
                  smart_explore: bool=False,
                  smart_explore_target_prob: float=.2,
+                 smart_explore_sampling: str="sub_rrt",
                  use_physx: bool=False):
         
         self.C = C
@@ -56,7 +58,7 @@ class Search:
         if use_physx:
             self.sim = ry.Simulation(C, engine=ry.SimulationEngine.physx, verbose=2)
         else:
-            self.sim = MjSim(open('data/twoFingers.xml', 'r').read(), C, view=False, verbose=0)
+            self.sim = MjSim(open("configs/twoFingers.xml", 'r').read(), C, view=False, verbose=0)
 
         if target_config_idx != -1:
             self.set_config(target_config_idx)
@@ -69,6 +71,7 @@ class Search:
         self.horizon = horizon
         self.smart_explore = smart_explore
         self.smart_sample_target_prob = smart_explore_target_prob
+        self.smart_explore_sampling = smart_explore_sampling
 
         self.k_best = k_best
         self.k_best_min = k_best_min
@@ -188,29 +191,102 @@ class Search:
                 node_idx = int(node_idx[0][0])
                 node = self.nodes[node_idx]
 
-                # Use the ES method to travel to the sampled state
-                end_C = ry.Config()
-                end_C.addConfigurationCopy(self.C)
-                end_C.setJointState(sim_sample[..., 3:][0])
-                for j, name in enumerate(self.relevant_frame_names):
-                    end_C.getFrame(name).setPosition(sim_sample[..., j:j+3][0])
+                if self.smart_explore_sampling == "sub_rrt":
+                    # Use the ES method to travel to the sampled state
+                    end_C = ry.Config()
+                    end_C.addConfigurationCopy(self.C)
+                    end_C.setJointState(sim_sample[..., 3:][0])
+                    for j, name in enumerate(self.relevant_frame_names):
+                        end_C.getFrame(name).setPosition(sim_sample[..., j:j+3][0])
 
-                S = Search(end_C, None, -1, end_C,
-                           k_best=1000,
-                           k_best_min=10,
-                           k_discount=100,
-                           k_discount_every=1000,
-                           max_nodes=10000,
-                           stepsize=self.stepsize,
-                           verbose=0)
+                    S = Search(end_C, None, -1, end_C,
+                            k_best=1000,
+                            k_best_min=10,
+                            k_discount=100,
+                            k_discount_every=100,
+                            max_nodes=1000,
+                            stepsize=self.stepsize,
+                            verbose=0)
 
-                new_root = SearchNode(-1, node.action, node.state, node.time, cost)
-                S.set_start_node(new_root)
-                path, cost = S.run(display=0.)
-                del S
+                    new_root = SearchNode(-1, node.action, node.state, node.time, cost)
+                    S.set_start_node(new_root)
+                    path, cost = S.run(display=0.)
+                    del S
 
-                new_node = SearchNode(node_idx, path[-1].action, path[-1].state, path[-1].time, cost, path, exploring)
-                self.nodes.append(new_node)
+                    cost = compute_cost(path[-1].state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
+                    new_node = SearchNode(node_idx, path[-1].action, path[-1].state, path[-1].time, cost, path, exploring)
+                    self.nodes.append(new_node)
+
+                elif self.smart_explore_sampling == "rs":
+                    # Sample random actions in closes node and pick the one closest to the sampled state
+                    best_node = None
+                    best_node_cost = float('inf')
+                    smart_explore_mini_samples = len(self.C.getJointState()) * 10
+
+                    for _ in range(smart_explore_mini_samples):
+                        self.sim.setState(*node.state)
+                        current_q = self.C.getJointState()
+                        new_node_time = node.time
+                        q_targets = []
+
+                        hor = np.random.randint(1, self.horizon+1)
+                        h = range(hor)
+                        for _ in h:
+                            q_target = current_q + self.stepsize * np.random.randn(current_q.size)
+                            q_targets.append(q_target)
+
+                            # Simulate for control_tau time
+                            self.simulate_action(q_target, new_node_time, display)
+                            current_q = q_target  # This might be wrong, ei. should be self.C.getJointState()
+                            new_node_time += self.tau_action
+
+                        # Save in new node
+                        state = self.sim.getState()
+                        
+                        cost2target = np.linalg.norm(sim_sample[0] - state[0][self.relevant_frames_idxs, :3].flatten())
+
+                        if best_node is None or cost2target < best_node_cost:
+                            cost = compute_cost(state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
+                            best_node = SearchNode(node_idx, np.array(q_targets), state, new_node_time, cost, explore_node=exploring)
+                            best_node_cost = cost2target
+
+                    self.nodes.append(best_node)
+
+                elif self.smart_explore_sampling == "cma":
+                    # Use BBO to sample next action
+                    current_q = self.C.getJointState()
+                    init_q = current_q + self.stepsize * np.random.randn(current_q.size)
+
+                    def eval_q_target(q: np.ndarray) -> float:
+                        self.sim.setState(*node.state)
+                        self.simulate_action(q, node.time, display)
+                        state = self.sim.getState()
+                        cost_to_target = np.linalg.norm(sim_sample[0] - state[0][self.relevant_frames_idxs, :3].flatten())
+                        return cost_to_target
+                    
+                    bbo_options = {
+                        "maxfevals": 60,
+                        "popsize": 10,
+                        "ftarget": 0,
+                        "verb_disp": 0,   # no display output
+                        "verb_log": 0,    # no logging to files
+                        "verbose": -9     # extra suppression of messages
+                    }
+                    q_best, es_result = cma.fmin2(eval_q_target, x0=init_q, sigma0=0.1, options=bbo_options)
+
+                    best_cost = es_result.result.fbest
+                    
+                    self.sim.setState(*node.state)
+                    self.simulate_action(q_best, node.time, display)
+                    state = self.sim.getState()
+
+                    new_node_time = node.time + self.tau_action
+                    cost = compute_cost(state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
+                    best_node = SearchNode(node_idx, q_best, state, new_node_time, cost, explore_node=exploring)
+                    self.nodes.append(best_node)
+
+                else:
+                    raise Exception(f"Smart explore sampling method '{self.smart_explore_sampling}' not implemented yet!")
 
             else:
                 # Pick random node

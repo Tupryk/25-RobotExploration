@@ -4,3 +4,4 @@ torch==2.8.0
 numpy==2.2.6
 h5py==3.14.0
 robotic==0.3.3
+cma==4.3.0
