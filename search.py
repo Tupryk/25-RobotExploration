@@ -7,7 +7,7 @@ from MujocoSim import *
 from tqdm import trange
 from sklearn.neighbors import NearestNeighbors
 
-from utils import compute_cost, k_means, sample_cluster_balanced
+from utils import compute_cost, k_means, sample_cluster_balanced, compute_contacts
 
 
 class SearchNode:
@@ -18,6 +18,7 @@ class SearchNode:
                  time: float,
                  cost: float,
                  path: list=None,
+                 contacts: list=np.array([]),
                  explore_node: bool=False):
         self.parent = parent
         self.action = action
@@ -25,6 +26,7 @@ class SearchNode:
         self.time = time
         self.cost = cost
         self.path = path
+        self.contacts = contacts
         self.explore_node = explore_node
 
 class Search:
@@ -45,15 +47,24 @@ class Search:
                  stepsize: float=.1,
                  horizon: int=1,
                  verbose: int=0,
+                 check_collisions: bool=False,
                  smart_explore: bool=False,
+                 sample_stable_configs: bool=False,
+                 expresive_cost: bool=False,
                  smart_explore_target_prob: float=.2,
+                 samples_per_dim: int=1000,
                  smart_explore_sampling: str="sub_rrt",
                  use_physx: bool=False):
+        
+        if smart_explore and expresive_cost and not sample_stable_configs and smart_explore_sampling != "rs":
+            raise Exception("If you want an expresive cost you need to sample from stable configs. Also, only implemented for RS.")
         
         self.C = C
         self.configs = configs
         self.obj = self.C.getFrame("obj")
         self.use_physx = use_physx
+        self.contactees_objs = ["l_fing", "r_fing", "obj"]
+        self.contacted_objs = ["table", "wall", "box", "l_fing", "r_fing", "obj"]
 
         if use_physx:
             self.sim = ry.Simulation(C, engine=ry.SimulationEngine.physx, verbose=2)
@@ -65,6 +76,7 @@ class Search:
         else:
             self.set_ry_config(target_config_C)
         self.target_state = self.sim.getState()
+        self.target_contacts = compute_contacts(self.C, self.contactees_objs, self.contacted_objs)
 
         self.max_nodes = max_nodes
         self.stepsize = stepsize
@@ -84,6 +96,12 @@ class Search:
         self.best_states = []
         self.min_cost = min_cost
 
+        self.check_collisions = check_collisions
+        self.samples_per_dim = samples_per_dim
+        self.expresive_cost = expresive_cost
+        self.sample_stable_configs = sample_stable_configs
+        self.robot_non_collidables = ["l_fing", "r_fing"]
+        self.env_non_collidables = ["table", "wall", "box"]
         self.relevant_frame_names = ["obj", "l_fing", "r_fing"]
         self.relevant_frames_weights = [1., 1., 1.]
         self.relevant_frames_idxs = [C.getFrameNames().index(rf) for rf in self.relevant_frame_names]
@@ -144,7 +162,10 @@ class Search:
         return node_idx, cluster_idx, labels
     
     def getNodeRelevantState(self, idx: int) -> np.ndarray:
-        return self.nodes[idx].state[0][self.relevant_frames_idxs, :3].flatten()
+        node_state = self.nodes[idx].state[0][self.relevant_frames_idxs, :3].flatten()
+        if self.expresive_cost:
+            node_state = np.concat((node_state, self.nodes[idx].contacts))
+        return node_state
 
     def set_start_node(self, root: SearchNode):
         self.nodes = [root]
@@ -153,12 +174,32 @@ class Search:
         self.best_states = [root.state[0]]
         self.kNN_nodes = np.array([self.getNodeRelevantState(0)])
 
+    def sample_q_target(self, current_q: np.ndarray):
+        
+        if self.check_collisions:
+            while True:
+                q_target = current_q + self.stepsize * np.random.randn(current_q.size)
+                self.C.setJointState(q_target)
+
+                collisions = False
+                for rf in self.robot_non_collidables:
+                    for ef in self.env_non_collidables:
+                        collisions = collisions or 0.01 < self.C.eval(ry.FS.negDistance, [rf, ef])[0][0]
+                
+                if not collisions: break
+        else:
+            q_target = current_q + self.stepsize * np.random.randn(current_q.size)
+
+        return q_target
+
     def run(self, display: float=1.) -> tuple[list[SearchNode], float]:
         
         if len(self.nodes) == 0:
             state = self.sim.getState()
+            
             cost = compute_cost(state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
-            root = SearchNode(-1, None, state, 0., cost)
+            root_contacts = compute_contacts(self.sim.C, self.contactees_objs, self.contacted_objs)
+            root = SearchNode(-1, None, state, 0., cost, contacts=root_contacts)
             self.set_start_node(root)
 
         if self.verbose > 0:
@@ -182,9 +223,22 @@ class Search:
                 exploring = not (np.random.uniform() < self.smart_sample_target_prob)
                 if exploring:
                     # Sample target sometimes
-                    sim_sample = np.random.uniform(low=-.3, high=.3, size=self.kNN_nodes.shape[1]).reshape(1, -1)
+                    if self.sample_stable_configs:
+                        ci = np.random.randint(0, 100)
+                        self.obj.setPosition(self.configs[ci,:3])
+                        self.C.setJointState(self.configs[ci,3:])
+                        frame_state = self.C.getFrameState()
+                        sim_sample = frame_state[self.relevant_frames_idxs, :3].flatten()
+                        if self.expresive_cost:
+                            sim_sample = np.concat((sim_sample, compute_contacts(self.C, self.contactees_objs, self.contacted_objs)))
+                        sim_sample = sim_sample.reshape(1, -1)
+                    else:
+                        sim_sample = np.random.uniform(low=-1., high=1., size=self.kNN_nodes.shape[1]).reshape(1, -1)
                 else:
-                    sim_sample = self.target_state[0][self.relevant_frames_idxs, :3].flatten().reshape(1, -1)
+                    sim_sample = self.target_state[0][self.relevant_frames_idxs, :3].flatten()
+                    if self.expresive_cost:
+                        sim_sample = np.concat((sim_sample, self.target_contacts))
+                    sim_sample = sim_sample.reshape(1, -1)
                 
                 # Pick closest node
                 _, node_idx = self.nbrs.kneighbors(sim_sample)
@@ -221,7 +275,7 @@ class Search:
                     # Sample random actions in closes node and pick the one closest to the sampled state
                     best_node = None
                     best_node_cost = float('inf')
-                    smart_explore_mini_samples = len(self.C.getJointState()) * 10
+                    smart_explore_mini_samples = len(self.C.getJointState()) * self.samples_per_dim
 
                     for _ in range(smart_explore_mini_samples):
                         self.sim.setState(*node.state)
@@ -232,7 +286,7 @@ class Search:
                         hor = np.random.randint(1, self.horizon+1)
                         h = range(hor)
                         for _ in h:
-                            q_target = current_q + self.stepsize * np.random.randn(current_q.size)
+                            q_target = self.sample_q_target(current_q)
                             q_targets.append(q_target)
 
                             # Simulate for control_tau time
@@ -242,12 +296,16 @@ class Search:
 
                         # Save in new node
                         state = self.sim.getState()
-                        
-                        cost2target = np.linalg.norm(sim_sample[0] - state[0][self.relevant_frames_idxs, :3].flatten())
+                        contacts = compute_contacts(self.sim.C, self.contactees_objs, self.contacted_objs)
+                        eval_state = state[0][self.relevant_frames_idxs, :3].flatten()
+                        if self.expresive_cost:
+                            eval_state = np.concat((eval_state, contacts))
+
+                        cost2target = np.linalg.norm(sim_sample[0] - eval_state)
 
                         if best_node is None or cost2target < best_node_cost:
                             cost = compute_cost(state, self.target_state, self.relevant_frames_idxs, self.relevant_frames_weights)
-                            best_node = SearchNode(node_idx, np.array(q_targets), state, new_node_time, cost, explore_node=exploring)
+                            best_node = SearchNode(node_idx, np.array(q_targets), state, new_node_time, cost, explore_node=exploring, contacts=contacts)
                             best_node_cost = cost2target
 
                     self.nodes.append(best_node)
@@ -300,7 +358,7 @@ class Search:
                 new_node_time = node.time
                 q_targets = []
                 for _ in range(self.horizon):
-                    q_target = current_q + self.stepsize * np.random.randn(current_q.size)
+                    q_target = self.sample_q_target(current_q)
                     q_targets.append(q_target)
 
                     # Simulate for control_tau time
@@ -352,7 +410,10 @@ class Search:
 
             # Report
             if self.verbose > 0:
-                pbar.set_postfix(best_cost=min(self.best_costs))
+                if not self.smart_explore:
+                    pbar.set_postfix(k_best=self.k_best, best_cost=min(self.best_costs))
+                else:
+                    pbar.set_postfix(best_cost=min(self.best_costs))
             if self.verbose > 1 and (i+1) % 1000 == 0:
                 print(f"#nodes: {len(self.nodes)} current node time: {node.time:.4f}, best cost: {min(self.best_costs)}, (k_best: {self.k_best})")
 

@@ -29,6 +29,18 @@ def compute_cost(state0: tuple,
     return cost
 
 
+def compute_contacts(C0: ry.Config, contactees: list[str], contacted: list[str]) -> np.ndarray:
+    contacts = np.zeros( len(contactees) * len(contacted) - len(contactees) )
+    idx = 0
+    for ees in contactees:
+        for ed in contacted:
+            if ees != ed:
+                if 0. >= C0.eval(ry.FS.negDistance, [ees, ed])[0][0]:
+                    contacts[idx] = 1
+                idx += 1
+    return contacts*.1
+
+
 def k_means(vectors: list[list[float]], k: int, cost_func, max_iter: int=100) -> list[int]:
     
     centroid_idxs = np.random.choice(len(vectors), k, replace=False)
