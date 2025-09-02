@@ -41,6 +41,11 @@ def compute_contacts(C0: ry.Config, contactees: list[str], contacted: list[str])
     return contacts*.1
 
 
+def randint_excluding(low: int, high: int, exclude: int):
+    x = np.random.randint(low, high - 1)
+    return x if x < exclude else x + 1
+
+
 def k_means(vectors: list[list[float]], k: int, cost_func, max_iter: int=100) -> list[int]:
     
     centroid_idxs = np.random.choice(len(vectors), k, replace=False)
