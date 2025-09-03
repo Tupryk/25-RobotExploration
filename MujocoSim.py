@@ -52,12 +52,15 @@ class MjSim:
         # mujoco.mj_setState(m,d,q, mujoco.mjtState.mjSTATE_CTRL)
 
     def pullConfig(self):
+        qpos = self.data.qpos
         qn = self.C.getJointDimension()
 
-        self.C.setJointState(self.data.qpos[:qn])
+        self.C.setJointState(qpos[:qn])
 
-        for i, f in enumerate(self.freeobjs):
-            f.setPose(self.data.qpos[qn + 7 * i : qn + 7 * (i + 1)])
+        start = qn
+        for f in self.freeobjs:
+            f.setPose(qpos[start:start + 7])
+            start += 7
 
     def run(self, steps, view=1.):
         for k in range(steps):
@@ -77,6 +80,9 @@ class MjSim:
     def step(self, u, tau, mode, view):
         self.run(math.ceil(tau/self.tau_sim), view)
         self.pullConfig()
+
+    def getJustFrameState(self):
+        return self.C.getFrameState()
 
     def getState(self):
         state = (

@@ -38,14 +38,12 @@ class SearchMulti:
                  max_nodes: int=100,
                  min_cost: float=5e-2,
                  stepsize: float=.1,
-                 horizon: int=1,
                  verbose: int=0,
                  check_collisions: bool=False,
-                 multi_target: bool=True,
                  target_prob: float=.2,
                  sample_count: int=1000):
         
-        self.run_name = "nouniformstart1_"
+        self.run_name = "uniform50_"
         self.C = C
         self.configs = configs
         self.obj = self.C.getFrame("obj")
@@ -54,7 +52,6 @@ class SearchMulti:
 
         self.max_nodes = max_nodes
         self.stepsize = stepsize
-        self.horizon = horizon
         self.target_prob = target_prob
 
         self.min_cost = min_cost
@@ -79,7 +76,6 @@ class SearchMulti:
             state = self.sim.getState()
             self.target_states.append(state)
 
-        self.multi_target = multi_target
         self.adj_map = AdjMap(self.min_cost)
 
     def simulate_action(self,
@@ -132,7 +128,7 @@ class SearchMulti:
             q_target = current_q + self.stepsize * np.random.randn(current_q.size)
 
         return q_target
-    
+
     def compute_costs(self, state: tuple) -> list:
         costs = []
         for t in self.target_states:
@@ -153,8 +149,7 @@ class SearchMulti:
 
         for _ in pbar:
 
-            # start_idx = np.random.randint(0, 100)
-            start_idx = 1
+            start_idx = np.random.randint(0, 100)
         
             # Fit kNN with current node states
             if len(self.trees[start_idx]) != 1:
@@ -166,57 +161,51 @@ class SearchMulti:
             target_config_idx = -1
             if exploring:
                 # Sample target sometimes
-                sim_sample = np.random.uniform(low=-1., high=1., size=self.trees_kNNs[start_idx].shape[1]).reshape(1, -1)
+                sim_sample = np.random.uniform(low=-1., high=1., size=self.trees_kNNs[start_idx].shape[1])
             else:
                 target_config_idx = randint_excluding(0, 100, start_idx)
                 t = self.target_states[target_config_idx]
                 sim_sample = t[0][self.relevant_frames_idxs, :3].flatten()
-                sim_sample = sim_sample.reshape(1, -1)
             
             # Pick closest node
-            _, node_idx = self.nbrs.kneighbors(sim_sample)
+            _, node_idx = self.nbrs.kneighbors(sim_sample.reshape(1, -1))
             node_idx = int(node_idx[0][0])
             node = self.trees[start_idx][node_idx]
 
             # Sample random actions in closes node and pick the one closest to the sampled state
-            best_node = None
             best_node_cost = float("inf")
 
+            node_start_time = node.time
+            start_state = node.state
+            self.sim.setState(*start_state)
+            current_q = self.C.getJointState()
+
             for _ in range(self.sample_count):
-                self.sim.setState(*node.state)
-                current_q = self.C.getJointState()
-                new_node_time = node.time
-                q_targets = []
+                self.sim.setState(*start_state)
 
-                hor = np.random.randint(1, self.horizon+1)
-                h = range(hor)
-                for _ in h:
-                    q_target = self.sample_q_target(current_q)
-                    q_targets.append(q_target)
+                q_target = self.sample_q_target(current_q)  # This is extremely slow!
 
-                    # Simulate for control_tau time
-                    self.simulate_action(q_target, new_node_time, display)
-                    current_q = q_target  # This might be wrong, ei. should be self.C.getJointState()
-                    new_node_time += self.tau_action
+                # Simulate for control_tau time
+                self.simulate_action(q_target, node_start_time, display)  # This is extremely slow!
 
-                # Save in new node
-                state = self.sim.getState()
-                eval_state = state[0][self.relevant_frames_idxs, :3].flatten()
+                state = self.sim.getJustFrameState()
+                eval_state = state[self.relevant_frames_idxs, :3].flatten()
 
-                cost2target = np.linalg.norm(sim_sample[0] - eval_state)
+                cost2target = np.linalg.norm(sim_sample - eval_state)
 
-                if best_node is None or cost2target < best_node_cost:
-                    best_node = MultiSearchNode(node_idx,
-                                                np.array(q_targets),
-                                                state,
-                                                new_node_time,
-                                                [],
-                                                explore_node=exploring,
-                                                target_config_idx=target_config_idx)
+                if cost2target < best_node_cost:
+                    best_state = self.sim.getState()
+                    best_q = q_target
                     best_node_cost = cost2target
-
-            costs = self.compute_costs(state)
-            best_node.costs = costs
+            
+            costs = self.compute_costs(best_state)
+            
+            best_node = MultiSearchNode(
+                node_idx, best_q, best_state,
+                node_start_time + self.tau_action,
+                costs, explore_node=exploring,
+                target_config_idx=target_config_idx)
+            
             self.trees[start_idx].append(best_node)
 
             # Report
